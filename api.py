@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘風險預測 API (NSCH + XAI + AI衛教)", version="3.1")
+app = FastAPI(title="兒童氣喘風險預測 API (NSCH + XAI + AI衛教)", version="3.2")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,7 +20,7 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘風險預測 API v3.1 (含個別因子分析與AI衛教) 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘風險預測 API v3.2 (含個別因子分析與AI衛教) 運作中！"}
 
 bundle = joblib.load("asthma_xgb_model.pkl")
 model = bundle["model"]
@@ -70,6 +70,50 @@ def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
     except Exception:
         return {col: 0.0 for col in input_df.columns}
 
+def call_gemini_safely(prompt: str) -> tuple[str, str]:
+    if not gemini_client:
+        return "", "尚未設定 GEMINI_API_KEY"
+
+    errors = []
+    initial_models = ["gemini-2.5-flash", "gemini-flash-latest", "gemini-2.5-flash-lite"]
+
+    for model_name in initial_models:
+        try:
+            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
+            text = (response.text or "").strip()
+            if text:
+                return text, ""
+        except Exception as e:
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
+
+    # 若預設清單皆失敗，動態查詢目前帳號可用的 Gemini 文字模型
+    discovered = []
+    try:
+        for m in gemini_client.models.list():
+            name = getattr(m, "name", "") or ""
+            low = name.lower()
+            actions = getattr(m, "supported_actions", None) or getattr(m, "supported_generation_methods", None) or []
+            if "gemini" in low and not any(bad in low for bad in ["image", "tts", "audio", "embedding", "veo", "imagen", "robotics", "live"]):
+                if not actions or "generateContent" in actions:
+                    short_name = name.replace("models/", "")
+                    if short_name not in initial_models:
+                        discovered.append(short_name)
+    except Exception as e:
+        errors.append(f"list_models=>{type(e).__name__}:{str(e)[:90]}")
+
+    # 優先試 flash 系列
+    discovered.sort(key=lambda x: (0 if "flash" in x.lower() else 1, x))
+    for model_name in discovered[:3]:
+        try:
+            response = gemini_client.models.generate_content(model=model_name, contents=prompt)
+            text = (response.text or "").strip()
+            if text:
+                return text, ""
+        except Exception as e:
+            errors.append(f"{model_name}=>{type(e).__name__}:{str(e)[:90]}")
+
+    return "", " | ".join(errors)
+
 def build_clinical_reference(age: float, risk_level: str, data: PatientInput) -> dict:
     has_red_flag = data.wheezing or data.night_morning_cough or data.exercise_temp_trigger
     recommend_eval = (risk_level in ["高風險", "中度風險"]) or has_red_flag
@@ -108,9 +152,6 @@ def build_clinical_reference(age: float, risk_level: str, data: PatientInput) ->
     }
 
 def generate_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, primary_risks, protective_list, clinical_ref):
-    if not gemini_client:
-        return "（尚未設定 GEMINI_API_KEY，僅顯示結構化分析與風險分數。）"
-
     risk_text = "、".join([f"{r['factor']}(影響{r['relative_impact_percent']}%)" for r in primary_risks]) or "無明顯陽性風險因子"
     prot_text = "、".join([p['factor'] for p in protective_list]) or "無顯著保護因子"
 
@@ -131,21 +172,10 @@ def generate_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, prima
 4. 【日常環境與暴露注意事項】：針對本個案勾選之環境或過敏狀況，提供具體居家照護方向。
 5. 【後續就醫及追蹤提醒】：說明是否建議安排專業醫療評估與後續追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
 """
-    last_error = ""
-    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
-        try:
-            response = gemini_client.models.generate_content(
-                model=model_name,
-                contents=prompt,
-            )
-            text = (response.text or "").strip()
-            if text:
-                return text
-        except Exception as e:
-            last_error = f"{type(e).__name__}: {str(e)}"
-            print(f"Gemini ({model_name}) 錯誤:", last_error)
-
-    return f"目前評估為「{risk_level}」（風險指數 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，原因：{last_error[:160]}）"
+    text, err = call_gemini_safely(prompt)
+    if text:
+        return text
+    return f"目前評估為「{risk_level}」（風險指數 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，原因：{err[:350]}）"
 
 @app.post("/predict")
 def predict_asthma_risk(data: PatientInput):
