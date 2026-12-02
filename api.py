@@ -8,7 +8,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="兒童氣喘風險預測 API (NSCH + XAI + AI衛教)", version="3.0")
+app = FastAPI(title="兒童氣喘風險預測 API (NSCH + XAI + AI衛教)", version="3.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -20,13 +20,13 @@ app.add_middleware(
 
 @app.get("/")
 def home():
-    return {"status": "OK", "message": "兒童氣喘風險預測 API v3.0 (含個別因子分析與AI衛教) 運作中！"}
+    return {"status": "OK", "message": "兒童氣喘風險預測 API v3.1 (含個別因子分析與AI衛教) 運作中！"}
 
 bundle = joblib.load("asthma_xgb_model.pkl")
 model = bundle["model"]
 feature_names = bundle["feature_names"]
 
-gemini_key = os.environ.get("GEMINI_API_KEY")
+gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
 gemini_client = genai.Client(api_key=gemini_key) if gemini_key else None
 
 class PatientInput(BaseModel):
@@ -59,7 +59,6 @@ def logit_to_prob(logit: float) -> float:
     return 1.0 / (1.0 + math.exp(-logit))
 
 def get_xgb_contribs(xgb_clf, input_df: pd.DataFrame) -> dict:
-    """呼叫 XGBoost 內建 TreeSHAP 取得每個特徵的對數勝算貢獻值"""
     try:
         dmat = xgb.DMatrix(input_df)
         try:
@@ -132,14 +131,21 @@ def generate_ai_explanation(age, sex_label, bmi, risk_percent, risk_level, prima
 4. 【日常環境與暴露注意事項】：針對本個案勾選之環境或過敏狀況，提供具體居家照護方向。
 5. 【後續就醫及追蹤提醒】：說明是否建議安排專業醫療評估與後續追蹤方向，並明確註明「本報告僅供健康篩檢與臨床參考，不應由 AI 直接取代醫師診斷或決定治療」。
 """
-    try:
-        response = gemini_client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=prompt,
-        )
-        return (response.text or "").strip() or f"評估為「{risk_level}」（{risk_percent}%），建議持續觀察呼吸道狀況。"
-    except Exception:
-        return f"目前評估為「{risk_level}」（風險指數 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 詳細文字解說暫時忙碌中）"
+    last_error = ""
+    for model_name in ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]:
+        try:
+            response = gemini_client.models.generate_content(
+                model=model_name,
+                contents=prompt,
+            )
+            text = (response.text or "").strip()
+            if text:
+                return text
+        except Exception as e:
+            last_error = f"{type(e).__name__}: {str(e)}"
+            print(f"Gemini ({model_name}) 錯誤:", last_error)
+
+    return f"目前評估為「{risk_level}」（風險指數 {risk_percent}%），{clinical_ref['evaluation_urgency']}。（AI 暫時忙碌，原因：{last_error[:160]}）"
 
 @app.post("/predict")
 def predict_asthma_risk(data: PatientInput):
@@ -182,7 +188,6 @@ def predict_asthma_risk(data: PatientInput):
     risk_percent = round(logit_to_prob(logit) * 100, 1)
     risk_level = "高風險" if risk_percent >= 65.0 else ("中度風險" if risk_percent >= 35.0 else "正常")
 
-    # 整理個別因子貢獻 (合併模型 TreeSHAP + 臨床校準對數勝算)
     raw_factors = []
     raw_factors.append(("兒童年齡", shap_dict.get("age", 0.0), True))
     raw_factors.append((f"生理性別 ({sex_label})", shap_dict.get("is_female", 0.0), True))
